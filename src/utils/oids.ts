@@ -164,7 +164,22 @@ export const EXTENSIONS: Record<string, string> = {
   '1.3.6.1.4.1.311.21.2': 'Microsoft Previous CA Certificate Hash',
   '1.3.6.1.4.1.311.21.7': 'Microsoft Certificate Template',
   '1.3.6.1.4.1.311.21.10': 'Microsoft Application Policies',
+  '1.3.6.1.4.1.311.20.2': 'Microsoft Certificate Template Name',
   '2.23.42.7.0': 'SET Hashed Root Key',
+}
+
+/** PKCS#10 certificate request attributes (RFC 2985 and common vendor ones). */
+export const CSR_ATTRIBUTES: Record<string, string> = {
+  '1.2.840.113549.1.9.2': 'Unstructured Name',
+  '1.2.840.113549.1.9.7': 'Challenge Password',
+  '1.2.840.113549.1.9.8': 'Unstructured Address',
+  '1.2.840.113549.1.9.14': 'Extension Request',
+  '1.2.840.113549.1.9.15': 'S/MIME Capabilities',
+  '1.3.6.1.4.1.311.2.1.14': 'Microsoft Extension Request',
+  '1.3.6.1.4.1.311.13.2.1': 'Microsoft Enrollment Name-Value Pair',
+  '1.3.6.1.4.1.311.13.2.2': 'Microsoft Enrollment CSP',
+  '1.3.6.1.4.1.311.13.2.3': 'Microsoft OS Version',
+  '1.3.6.1.4.1.311.21.20': 'Microsoft Request Client Info',
 }
 
 /** Extended key usage purposes. */
