@@ -20,6 +20,7 @@ import {
 } from './asn1'
 import {
   ACCESS_METHODS,
+  CSR_ATTRIBUTES,
   DN_ATTRIBUTES,
   DN_DESCRIPTIONS,
   EC_CURVES,
@@ -114,6 +115,36 @@ export interface CertificateInfo {
   derBytes: number
 }
 
+export interface CsrAttribute {
+  oid: string
+  name: string
+  /** Human-readable value; one entry per attribute value. */
+  lines: string[]
+}
+
+/** A PKCS#10 certificate signing request. */
+export interface CsrInfo {
+  version: number
+  subject: DistinguishedName
+  publicKey: PublicKeyInfo
+  /** Extensions asked for in the extensionRequest attribute. */
+  extensions: CertExtension[]
+  subjectAltNames: GeneralName[]
+  /** Every attribute other than the extension request. */
+  attributes: CsrAttribute[]
+  signatureAlgorithm: string
+  signatureAlgorithmOid: string
+  signatureWeak: boolean
+  signatureHex: string
+  spkiPinSha256: string
+  pem: string
+  derBytes: number
+}
+
+export type ParsedCertificateInput =
+  | { kind: 'certificates'; certs: CertificateInfo[] }
+  | { kind: 'csr'; csr: CsrInfo }
+
 export type ValidityState = 'valid' | 'expired' | 'not-yet-valid' | 'unknown'
 
 const STRING_TAGS = new Set<number>([
@@ -163,10 +194,40 @@ function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
-function toPem(der: Uint8Array): string {
+function toPem(der: Uint8Array, label = 'CERTIFICATE'): string {
   const b64 = bytesToBase64(der)
   const lines = b64.match(/.{1,64}/g) || []
-  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`
+  return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----`
+}
+
+/**
+ * True when a parsed DER value has the shape of a PKCS#10 request:
+ * SEQUENCE { SEQUENCE { INTEGER version, Name, SubjectPublicKeyInfo, [0] attributes }, ... }.
+ * A certificate's tbsCertificate has at least six fields, so the two cannot be confused.
+ */
+function isCsrStructure(root: Asn1Node): boolean {
+  const info = root.children[0]
+  if (!isSequence(root) || !info || !isSequence(info)) return false
+  const f = info.children
+  if (f.length < 3 || f.length > 4) return false
+  const spki = f[2]
+  return (
+    f[0].tagClass === CLASS_UNIVERSAL &&
+    f[0].tag === TAG.INTEGER &&
+    isSequence(f[1]) &&
+    isSequence(spki) &&
+    spki.children[1]?.tagClass === CLASS_UNIVERSAL &&
+    spki.children[1]?.tag === TAG.BIT_STRING &&
+    (f.length === 3 || isContext(f[3], 0))
+  )
+}
+
+function isCsrDer(der: Uint8Array): boolean {
+  try {
+    return isCsrStructure(parseDer(der))
+  } catch {
+    return false
+  }
 }
 
 // Tag, header size and content length of the DER value at `off`, or null if it
@@ -191,6 +252,7 @@ function derHeader(bytes: Uint8Array, off: number) {
  * Read a dropped certificate file. A file that starts like a large DER
  * SEQUENCE (0x30 then a long-form length, which plain text never does) is
  * treated as binary: each back-to-back certificate becomes a PEM block.
+ * A certificate request gets a CERTIFICATE REQUEST block instead.
  * Private keys and keystores (first inner value an INTEGER) are refused, and
  * anything else binary is passed on as hex so the parser reports it honestly.
  * Other files are read as text.
@@ -210,11 +272,12 @@ export async function readCertificateFile(file: File): Promise<string> {
     const inner = bytes[off + h.hdr]
     if (inner === 0x02) {
       throw new Error(
-        `${file.name} looks like a private key or keystore, not a certificate. Never paste private keys into a debugging tool — this tab reads X.509 certificates only.`,
+        `${file.name} looks like a private key or keystore, not a certificate. Never paste private keys into a debugging tool — this tab reads X.509 certificates and certificate requests only.`,
       )
     }
     if (inner !== 0x30) return bytesToHex(bytes)
-    pems.push(toPem(bytes.subarray(off, off + h.hdr + h.len)))
+    const der = bytes.subarray(off, off + h.hdr + h.len)
+    pems.push(toPem(der, isCsrDer(der) ? 'CERTIFICATE REQUEST' : 'CERTIFICATE'))
     off += h.hdr + h.len
   }
   return pems.join('\n')
@@ -226,7 +289,7 @@ function bytesToHex(bytes: Uint8Array): string {
 
 /**
  * Pull DER blobs out of whatever the user pasted:
- *  - one or more PEM blocks (with header/footer)
+ *  - one or more PEM blocks (with header/footer), certificates or requests
  *  - `<ds:X509Certificate>` elements copied from SAML metadata
  *  - bare base64 or base64url, header/footer omitted
  *  - hex, with or without colon separators
@@ -241,7 +304,13 @@ function extractDer(input: string): Uint8Array<ArrayBuffer>[] {
   PEM_BLOCK.lastIndex = 0
   for (let m = PEM_BLOCK.exec(trimmed); m; m = PEM_BLOCK.exec(trimmed)) {
     const label = m[1].trim()
-    if (label === 'CERTIFICATE' || label === 'X509 CERTIFICATE' || label === 'TRUSTED CERTIFICATE') {
+    if (
+      label === 'CERTIFICATE' ||
+      label === 'X509 CERTIFICATE' ||
+      label === 'TRUSTED CERTIFICATE' ||
+      label === 'CERTIFICATE REQUEST' ||
+      label === 'NEW CERTIFICATE REQUEST'
+    ) {
       const which = blocks.length === 0 ? 'The PEM block' : `PEM block ${blocks.length + 1}`
       blocks.push(decodeBase64Block(m[2], which))
     } else {
@@ -253,11 +322,11 @@ function extractDer(input: string): Uint8Array<ArrayBuffer>[] {
     const label = unsupported[0]
     if (label.includes('PRIVATE KEY')) {
       throw new Error(
-        `That is a "${label}" block, not a certificate. Never paste private keys into a debugging tool — this tab reads X.509 certificates only.`,
+        `That is a "${label}" block, not a certificate. Never paste private keys into a debugging tool — this tab reads X.509 certificates and certificate requests only.`,
       )
     }
     throw new Error(
-      `Found a "${label}" PEM block. This tab reads X.509 certificates (-----BEGIN CERTIFICATE-----).`,
+      `Found a "${label}" PEM block. This tab reads X.509 certificates (-----BEGIN CERTIFICATE-----) and certificate requests (-----BEGIN CERTIFICATE REQUEST-----).`,
     )
   }
 
@@ -281,7 +350,7 @@ function extractDer(input: string): Uint8Array<ArrayBuffer>[] {
   // Bare base64, no header/footer.
   if (!/^[A-Za-z0-9+/_=-]+$/.test(compact)) {
     throw new Error(
-      'Could not read the input. Paste a PEM certificate (with or without the BEGIN/END lines), base64 DER, or hex DER.',
+      'Could not read the input. Paste a PEM certificate or certificate request (with or without the BEGIN/END lines), base64 DER, or hex DER.',
     )
   }
   try {
@@ -660,6 +729,94 @@ function parseExtensions(extsNode: Asn1Node): CertExtension[] {
   return extensions
 }
 
+function sanFromExtensions(extensions: CertExtension[]): GeneralName[] {
+  // A CSR can ask for SANs twice (standard and Microsoft extension requests).
+  const lines = extensions.filter((e) => e.oid === '2.5.29.17').flatMap((e) => e.lines)
+  return lines.map((line) => {
+    const idx = line.indexOf(': ')
+    return idx === -1
+      ? { type: 'name', value: line }
+      : { type: line.slice(0, idx), value: line.slice(idx + 2) }
+  })
+}
+
+/** Readable form of one attribute value: its strings and OIDs, else hex. */
+function describeAttributeValue(node: Asn1Node): string {
+  const parts: string[] = []
+  const collect = (n: Asn1Node) => {
+    if (n.tagClass === CLASS_UNIVERSAL && STRING_TAGS.has(n.tag)) parts.push(readString(n))
+    else if (n.tagClass === CLASS_UNIVERSAL && n.tag === TAG.OID) {
+      const oid = readOid(n)
+      parts.push(describeOid(oid) || CSR_ATTRIBUTES[oid] || oid)
+    } else if (n.tagClass === CLASS_UNIVERSAL && n.tag === TAG.INTEGER && n.content.length <= 6) {
+      parts.push(readIntegerSigned(n).toString())
+    }
+    n.children.forEach(collect)
+  }
+  collect(node)
+  if (parts.length > 0) return parts.join(' · ')
+  const hex = toHex(node.content, ':')
+  return hex.length > 600 ? `${hex.slice(0, 600)}… (${node.content.length} bytes)` : hex
+}
+
+async function parseCsr(der: Uint8Array<ArrayBuffer>, root: Asn1Node): Promise<CsrInfo> {
+  const [info, sigAlgNode, sigValueNode] = root.children
+  if (!sigAlgNode || !sigValueNode) {
+    throw new Error('Malformed certificate request: expected requestInfo, algorithm and signature')
+  }
+  const [versionNode, subjectNode, spkiNode, attrsNode] = info.children
+
+  const extensions: CertExtension[] = []
+  const attributes: CsrAttribute[] = []
+  // Attributes ::= [0] IMPLICIT SET OF SEQUENCE { type OID, values SET OF ANY }
+  for (const attr of attrsNode?.children ?? []) {
+    const oidNode = attr.children[0]
+    if (!oidNode) continue
+    const oid = readOid(oidNode)
+    const values = attr.children[1]?.children ?? []
+    const name = CSR_ATTRIBUTES[oid] || describeOid(oid) || oid
+    if (oid === '1.2.840.113549.1.9.14' || oid === '1.3.6.1.4.1.311.2.1.14') {
+      // The value is an Extensions SEQUENCE, the same one a certificate carries.
+      try {
+        for (const value of values) extensions.push(...parseExtensions(value))
+      } catch (e) {
+        attributes.push({
+          oid,
+          name,
+          lines: [`Could not parse requested extensions: ${e instanceof Error ? e.message : 'error'}`],
+        })
+      }
+      continue
+    }
+    let lines: string[]
+    try {
+      lines = values.length ? values.map(describeAttributeValue) : ['(no value)']
+    } catch (e) {
+      lines = [`Could not parse attribute value: ${e instanceof Error ? e.message : 'error'}`]
+    }
+    attributes.push({ oid, name, lines })
+  }
+
+  const signatureAlgorithmOid = sigAlgNode.children[0] ? readOid(sigAlgNode.children[0]) : ''
+  const spkiHash = await crypto.subtle.digest('SHA-256', der.slice(spkiNode.start, spkiNode.end))
+
+  return {
+    version: readSmallInteger(versionNode) + 1,
+    subject: parseName(subjectNode),
+    publicKey: parsePublicKey(spkiNode),
+    extensions,
+    subjectAltNames: sanFromExtensions(extensions),
+    attributes,
+    signatureAlgorithm: SIGNATURE_ALGORITHMS[signatureAlgorithmOid] || signatureAlgorithmOid || 'unknown',
+    signatureAlgorithmOid,
+    signatureWeak: WEAK_SIGNATURE_ALGORITHMS.has(signatureAlgorithmOid),
+    signatureHex: toHex(bitStringBytes(sigValueNode), ':'),
+    spkiPinSha256: bytesToBase64(new Uint8Array(spkiHash)),
+    pem: toPem(der, 'CERTIFICATE REQUEST'),
+    derBytes: der.length,
+  }
+}
+
 async function digestHex(algorithm: 'SHA-1' | 'SHA-256', data: Uint8Array<ArrayBuffer>): Promise<string> {
   const hash = await crypto.subtle.digest(algorithm, data)
   return toHex(new Uint8Array(hash), ':').toUpperCase()
@@ -720,13 +877,7 @@ async function parseOne(der: Uint8Array<ArrayBuffer>): Promise<CertificateInfo> 
   const pathLenLine = basicConstraints?.lines.find((l) => l.startsWith('Path length constraint:'))
   const pathLength = pathLenLine ? Number(pathLenLine.split(':')[1].trim()) : null
 
-  const san = extensions.find((e) => e.oid === '2.5.29.17')
-  const subjectAltNames: GeneralName[] = (san?.lines || []).map((line) => {
-    const idx = line.indexOf(': ')
-    return idx === -1
-      ? { type: 'name', value: line }
-      : { type: line.slice(0, idx), value: line.slice(idx + 2) }
-  })
+  const subjectAltNames = sanFromExtensions(extensions)
 
   const spkiDer = der.slice(spkiNode.start, spkiNode.end)
   const spkiHash = await crypto.subtle.digest('SHA-256', spkiDer)
@@ -761,13 +912,33 @@ async function parseOne(der: Uint8Array<ArrayBuffer>): Promise<CertificateInfo> 
 }
 
 /**
- * Parse every certificate in the pasted text. Multiple PEM blocks (a chain)
- * are all returned, in the order they appear.
+ * Parse the pasted text as either one certificate request or a list of
+ * certificates. Each DER value is classified by its structure, so a request
+ * is recognised however it was pasted (PEM, bare base64, hex or a .csr file).
  */
-export async function parseCertificates(input: string): Promise<CertificateInfo[]> {
+export async function parseCertificateInput(input: string): Promise<ParsedCertificateInput> {
   const blocks = extractDer(input)
-  if (blocks.length === 0) throw new Error('No certificate found in the input.')
+  if (blocks.length === 0) throw new Error('No certificate or certificate request found in the input.')
 
+  const roots = blocks.map((der) => {
+    try {
+      return parseDer(der)
+    } catch {
+      return null
+    }
+  })
+  const csrIndex = roots.findIndex((root) => root !== null && isCsrStructure(root))
+  if (csrIndex === -1) return { kind: 'certificates', certs: await parseCertificateBlocks(blocks) }
+  if (blocks.length > 1) {
+    throw new Error(
+      `Found a certificate request among ${blocks.length} PEM blocks. Paste one certificate request on its own, or certificates without the request.`,
+    )
+  }
+  return { kind: 'csr', csr: await parseCsr(blocks[0], roots[0]!) }
+}
+
+/** Parse every certificate block, in the order they appear (a chain stays in order). */
+async function parseCertificateBlocks(blocks: Uint8Array<ArrayBuffer>[]): Promise<CertificateInfo[]> {
   const certs: CertificateInfo[] = []
   for (let index = 0; index < blocks.length; index++) {
     try {
@@ -809,7 +980,10 @@ export function formatDuration(from: Date, to: Date): string {
 }
 
 /** True when `hostname` matches any SAN dNSName (wildcards included). */
-export function matchesHostname(cert: CertificateInfo, hostname: string): boolean {
+export function matchesHostname(
+  cert: Pick<CertificateInfo, 'subject' | 'subjectAltNames'>,
+  hostname: string,
+): boolean {
   const host = hostname.trim().toLowerCase().replace(/\.$/, '')
   if (!host) return false
   const names = cert.subjectAltNames.filter((n) => n.type === 'DNS').map((n) => n.value.toLowerCase())

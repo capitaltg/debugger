@@ -2,7 +2,7 @@
 
 Source: [github.com/capitaltg/debugger](https://github.com/capitaltg/debugger)
 
-A client-side web application for decoding and inspecting JWT and SAML authentication tokens, X.509 certificates, parsing URLs and email lists, exploring JSON and XML, and formatting SQL. All processing happens in the browser — no data is sent to any server.
+A client-side web application for decoding and inspecting JWT and SAML authentication tokens, X.509 certificates and CSRs, parsing URLs and email lists, exploring JSON and XML, and formatting SQL. All processing happens in the browser — no data is sent to any server.
 
 ## Features
 
@@ -32,7 +32,8 @@ A client-side web application for decoding and inspecting JWT and SAML authentic
 - Computes SHA-256 and SHA-1 fingerprints plus the `pin-sha256` public key pin, with one-click copy of any single certificate as PEM
 - Optional hostname check against the certificate's SAN entries, including wildcard rules
 - Names anomalies instead of normalizing them away: negative serial numbers, weak signature algorithms, and multi-valued RDNs are shown as encoded
-- Refuses to parse a private key block, and names the PEM label it found when the input is a CSR or key rather than a certificate
+- Recognizes certificate signing requests (CSRs, PKCS#10) in any of the same forms, or as a dropped `.csr` file, and shows the subject, public key, requested extensions and SANs, other attributes (such as a challenge password), and the `pin-sha256` of the requested public key
+- Refuses to parse a private key block, and names the PEM label it found when the input is some other kind of PEM block
 
 ### URL Parser
 - Breaks a URL into origin, path, and fragment

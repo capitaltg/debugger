@@ -6,10 +6,15 @@ import {
   formatDate,
   formatDuration,
   matchesHostname,
-  parseCertificates,
+  parseCertificateInput,
   readCertificateFile,
   validityState,
+  type CertExtension,
   type CertificateInfo,
+  type CsrInfo,
+  type GeneralName,
+  type ParsedCertificateInput,
+  type PublicKeyInfo,
 } from '../utils/certificate'
 
 function ValidityBadge({ cert }: { cert: CertificateInfo }) {
@@ -62,6 +67,150 @@ function NameTable({ name }: { name: CertificateInfo['subject'] }) {
   )
 }
 
+function SanCard({ names, title }: { names: GeneralName[]; title: string }) {
+  if (names.length === 0) return null
+  return (
+    <div className="section-card">
+      <div className="card-header">
+        <h3 style={{ color: 'var(--green)' }}>{title}</h3>
+        <span className="badge badge-green">{names.length} NAMES</span>
+      </div>
+      <div className="card-body">
+        <div className="saml-attributes">
+          {names.map((n, i) => (
+            <div className="saml-attr-row" key={`${n.type}-${n.value}-${i}`}>
+              <span className="saml-attr-name" style={{ minWidth: 90 }}>{n.type}</span>
+              <span className="saml-attr-value">{n.value}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PublicKeyCard({ publicKey }: { publicKey: PublicKeyInfo }) {
+  return (
+    <div className="section-card">
+      <div className="card-header">
+        <h3 style={{ color: 'var(--accent)' }}>Public Key</h3>
+        <span className="badge badge-blue">{publicKey.algorithm}</span>
+        {publicKey.bits && <span className="badge badge-cyan">{publicKey.bits} BITS</span>}
+      </div>
+      <div className="card-body">
+        <div className="info-grid">
+          <div className="info-item">
+            <span className="info-label">Algorithm</span>
+            <span className="info-value" title={publicKey.algorithmOid}>
+              {publicKey.algorithm} ({publicKey.algorithmOid})
+            </span>
+          </div>
+          {publicKey.curve && (
+            <div className="info-item">
+              <span className="info-label">Curve</span>
+              <span className="info-value">{publicKey.curve}</span>
+            </div>
+          )}
+          {publicKey.exponent && (
+            <div className="info-item">
+              <span className="info-label">Exponent</span>
+              <span className="info-value">{publicKey.exponent}</span>
+            </div>
+          )}
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <span className="info-label">{publicKey.modulus ? 'Modulus' : 'Key'}</span>
+          <div className="json-display" style={{ color: 'var(--text-bright)', maxHeight: 160, overflow: 'auto' }}>
+            {publicKey.modulus || publicKey.keyHex}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ExtensionsCard({
+  title,
+  extensions,
+  emptyText,
+}: {
+  title: string
+  extensions: CertExtension[]
+  emptyText: string
+}) {
+  return (
+    <div className="section-card">
+      <div className="card-header">
+        <h3 style={{ color: 'var(--green)' }}>{title}</h3>
+        <span className="badge badge-green">{extensions.length}</span>
+      </div>
+      <div className="card-body">
+        {extensions.length === 0 ? (
+          <p style={{ fontSize: 13, color: 'var(--text)' }}>{emptyText}</p>
+        ) : (
+          <table className="claim-table">
+            <thead>
+              <tr>
+                <th>Extension</th>
+                <th>Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              {extensions.map((ext, i) => (
+                <tr key={`${ext.oid}-${i}`}>
+                  <td className="claim-name" style={{ whiteSpace: 'normal' }}>
+                    {ext.name}
+                    {ext.critical && (
+                      <span className="badge badge-red" style={{ marginLeft: 6 }}>
+                        CRITICAL
+                      </span>
+                    )}
+                    <div style={{ fontSize: 11, color: 'var(--text)', marginTop: 2 }}>{ext.oid}</div>
+                  </td>
+                  <td className="claim-value" style={{ whiteSpace: 'pre-wrap' }}>
+                    {ext.lines.join('\n')}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function publicKeySummary(publicKey: PublicKeyInfo): string {
+  return publicKey.curve
+    ? `${publicKey.algorithm} · ${publicKey.curve}`
+    : `${publicKey.algorithm}${publicKey.bits ? ` ${publicKey.bits} bits` : ''}`
+}
+
+function useCopy(text: string) {
+  const [copied, setCopied] = useState(false)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setCopied(false)
+    }
+  }
+  return { copied, copy }
+}
+
+function HostnameResult({ match, hostname, what }: { match: boolean | null; hostname: string; what: string }) {
+  if (match === null) return null
+  return (
+    <p style={{ marginTop: 8, fontSize: 12, color: match ? 'var(--green)' : 'var(--red)' }}>
+      {match
+        ? `✓ ${hostname.trim()} matches this ${what}`
+        : `✗ ${hostname.trim()} does not match any name in this ${what}`}
+    </p>
+  )
+}
+
 function CertificateCards({
   cert,
   index,
@@ -73,20 +222,10 @@ function CertificateCards({
   total: number
   hostname: string
 }) {
-  const [copied, setCopied] = useState(false)
+  const { copied, copy: copyPem } = useCopy(cert.pem)
   const cn = cert.subject.components.find((c) => c.type === 'CN')?.value
   const issuerCn = cert.issuer.components.find((c) => c.type === 'CN')?.value
   const hostMatch = hostname.trim() ? matchesHostname(cert, hostname) : null
-
-  async function copyPem() {
-    try {
-      await navigator.clipboard.writeText(cert.pem)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    } catch {
-      setCopied(false)
-    }
-  }
 
   return (
     <>
@@ -134,11 +273,7 @@ function CertificateCards({
             </div>
             <div className="info-item">
               <span className="info-label">Public Key</span>
-              <span className="info-value">
-                {cert.publicKey.curve
-                  ? `${cert.publicKey.algorithm} · ${cert.publicKey.curve}`
-                  : `${cert.publicKey.algorithm}${cert.publicKey.bits ? ` ${cert.publicKey.bits} bits` : ''}`}
-              </span>
+              <span className="info-value">{publicKeySummary(cert.publicKey)}</span>
             </div>
             <div className="info-item">
               <span className="info-label">Signature Algorithm</span>
@@ -176,41 +311,11 @@ function CertificateCards({
               certainly issued by a misconfigured CA.
             </p>
           )}
-          {hostMatch !== null && (
-            <p
-              style={{
-                marginTop: 8,
-                fontSize: 12,
-                color: hostMatch ? 'var(--green)' : 'var(--red)',
-              }}
-            >
-              {hostMatch
-                ? `✓ ${hostname.trim()} matches this certificate`
-                : `✗ ${hostname.trim()} does not match any name in this certificate`}
-            </p>
-          )}
+          <HostnameResult match={hostMatch} hostname={hostname} what="certificate" />
         </div>
       </div>
 
-      {/* Subject Alternative Names */}
-      {cert.subjectAltNames.length > 0 && (
-        <div className="section-card">
-          <div className="card-header">
-            <h3 style={{ color: 'var(--green)' }}>Subject Alternative Names</h3>
-            <span className="badge badge-green">{cert.subjectAltNames.length} NAMES</span>
-          </div>
-          <div className="card-body">
-            <div className="saml-attributes">
-              {cert.subjectAltNames.map((n, i) => (
-                <div className="saml-attr-row" key={`${n.type}-${n.value}-${i}`}>
-                  <span className="saml-attr-name" style={{ minWidth: 90 }}>{n.type}</span>
-                  <span className="saml-attr-value">{n.value}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+      <SanCard names={cert.subjectAltNames} title="Subject Alternative Names" />
 
       {/* Subject */}
       <div className="section-card">
@@ -245,82 +350,13 @@ function CertificateCards({
         </div>
       </div>
 
-      {/* Public key */}
-      <div className="section-card">
-        <div className="card-header">
-          <h3 style={{ color: 'var(--accent)' }}>Public Key</h3>
-          <span className="badge badge-blue">{cert.publicKey.algorithm}</span>
-          {cert.publicKey.bits && <span className="badge badge-cyan">{cert.publicKey.bits} BITS</span>}
-        </div>
-        <div className="card-body">
-          <div className="info-grid">
-            <div className="info-item">
-              <span className="info-label">Algorithm</span>
-              <span className="info-value" title={cert.publicKey.algorithmOid}>
-                {cert.publicKey.algorithm} ({cert.publicKey.algorithmOid})
-              </span>
-            </div>
-            {cert.publicKey.curve && (
-              <div className="info-item">
-                <span className="info-label">Curve</span>
-                <span className="info-value">{cert.publicKey.curve}</span>
-              </div>
-            )}
-            {cert.publicKey.exponent && (
-              <div className="info-item">
-                <span className="info-label">Exponent</span>
-                <span className="info-value">{cert.publicKey.exponent}</span>
-              </div>
-            )}
-          </div>
-          <div style={{ marginTop: 12 }}>
-            <span className="info-label">{cert.publicKey.modulus ? 'Modulus' : 'Key'}</span>
-            <div className="json-display" style={{ color: 'var(--text-bright)', maxHeight: 160, overflow: 'auto' }}>
-              {cert.publicKey.modulus || cert.publicKey.keyHex}
-            </div>
-          </div>
-        </div>
-      </div>
+      <PublicKeyCard publicKey={cert.publicKey} />
 
-      {/* Extensions */}
-      <div className="section-card">
-        <div className="card-header">
-          <h3 style={{ color: 'var(--green)' }}>Extensions</h3>
-          <span className="badge badge-green">{cert.extensions.length}</span>
-        </div>
-        <div className="card-body">
-          {cert.extensions.length === 0 ? (
-            <p style={{ fontSize: 13, color: 'var(--text)' }}>No extensions (v1 certificate)</p>
-          ) : (
-            <table className="claim-table">
-              <thead>
-                <tr>
-                  <th>Extension</th>
-                  <th>Value</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cert.extensions.map((ext, i) => (
-                  <tr key={`${ext.oid}-${i}`}>
-                    <td className="claim-name" style={{ whiteSpace: 'normal' }}>
-                      {ext.name}
-                      {ext.critical && (
-                        <span className="badge badge-red" style={{ marginLeft: 6 }}>
-                          CRITICAL
-                        </span>
-                      )}
-                      <div style={{ fontSize: 11, color: 'var(--text)', marginTop: 2 }}>{ext.oid}</div>
-                    </td>
-                    <td className="claim-value" style={{ whiteSpace: 'pre-wrap' }}>
-                      {ext.lines.join('\n')}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      </div>
+      <ExtensionsCard
+        title="Extensions"
+        extensions={cert.extensions}
+        emptyText="No extensions (v1 certificate)"
+      />
 
       {/* Fingerprints */}
       <div className="section-card">
@@ -354,10 +390,140 @@ function CertificateCards({
   )
 }
 
+function CsrCards({ csr, hostname }: { csr: CsrInfo; hostname: string }) {
+  const { copied, copy } = useCopy(csr.pem)
+  const cn = csr.subject.components.find((c) => c.type === 'CN')?.value
+  const hostMatch = hostname.trim() ? matchesHostname(csr, hostname) : null
+
+  return (
+    <>
+      <div className="section-card">
+        <div className="card-header">
+          <h3 style={{ color: 'var(--accent)' }}>Certificate Request</h3>
+          <span className="badge badge-blue">CSR · PKCS#10</span>
+          {csr.signatureWeak && <span className="badge badge-red">WEAK SIGNATURE</span>}
+        </div>
+        <div className="card-body">
+          <div className="info-grid">
+            <div className="info-item">
+              <span className="info-label">Subject (CN)</span>
+              <span className="info-value">{cn || csr.subject.text || '—'}</span>
+            </div>
+            <div className="info-item">
+              <span className="info-label">Public Key</span>
+              <span className="info-value">{publicKeySummary(csr.publicKey)}</span>
+            </div>
+            <div className="info-item">
+              <span className="info-label">Signature Algorithm</span>
+              <span className="info-value" style={csr.signatureWeak ? { color: 'var(--red)' } : undefined}>
+                {csr.signatureAlgorithm}
+              </span>
+            </div>
+            <div className="info-item">
+              <span className="info-label">Version</span>
+              <span className="info-value">v{csr.version}</span>
+            </div>
+          </div>
+          <p style={{ marginTop: 12, fontSize: 12, color: 'var(--text)' }}>
+            {csr.derBytes} bytes DER · The request&apos;s signature is not verified here.
+          </p>
+          {csr.signatureWeak && (
+            <p style={{ marginTop: 4, fontSize: 12, color: 'var(--red)' }}>
+              This request is signed with an algorithm that is no longer considered secure; most CAs
+              will reject it.
+            </p>
+          )}
+          <HostnameResult match={hostMatch} hostname={hostname} what="request" />
+        </div>
+      </div>
+
+      <SanCard names={csr.subjectAltNames} title="Requested Subject Alternative Names" />
+
+      <div className="section-card">
+        <div className="card-header">
+          <h3 style={{ color: 'var(--cyan)' }}>Subject</h3>
+          <span className="badge badge-cyan">DN</span>
+        </div>
+        <div className="card-body">
+          <div className="json-display" style={{ marginBottom: 12, color: 'var(--text)' }}>
+            {csr.subject.text || '(empty)'}
+          </div>
+          <NameTable name={csr.subject} />
+        </div>
+      </div>
+
+      <PublicKeyCard publicKey={csr.publicKey} />
+
+      <ExtensionsCard
+        title="Requested Extensions"
+        extensions={csr.extensions}
+        emptyText="No extensions requested. The CA decides which extensions the certificate gets."
+      />
+
+      {csr.attributes.length > 0 && (
+        <div className="section-card">
+          <div className="card-header">
+            <h3 style={{ color: 'var(--amber)' }}>Attributes</h3>
+            <span className="badge badge-amber">{csr.attributes.length}</span>
+          </div>
+          <div className="card-body">
+            <table className="claim-table">
+              <thead>
+                <tr>
+                  <th>Attribute</th>
+                  <th>Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                {csr.attributes.map((attr, i) => (
+                  <tr key={`${attr.oid}-${i}`}>
+                    <td className="claim-name" style={{ whiteSpace: 'normal' }}>
+                      {attr.name}
+                      <div style={{ fontSize: 11, color: 'var(--text)', marginTop: 2 }}>{attr.oid}</div>
+                    </td>
+                    <td className="claim-value" style={{ whiteSpace: 'pre-wrap' }}>
+                      {attr.lines.join('\n')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <div className="section-card">
+        <div className="card-header">
+          <h3 style={{ color: 'var(--cyan)' }}>Public Key Pin</h3>
+          <span className="badge badge-cyan">DIGEST</span>
+          <button
+            className="json-expand-toggle"
+            onClick={copy}
+            title="Copy this request as PEM, with the BEGIN/END lines"
+          >
+            {copied ? 'Copied' : 'Copy PEM'}
+          </button>
+        </div>
+        <div className="card-body">
+          <div className="info-item">
+            <span
+              className="info-label"
+              title="Usually equals the issued certificate's pin; a CA that re-encodes the key (e.g. a compressed EC point) changes it"
+            >
+              pin-sha256 of the requested public key
+            </span>
+            <span className="info-value">{csr.spkiPinSha256}</span>
+          </div>
+        </div>
+      </div>
+    </>
+  )
+}
+
 export function CertificateParser() {
   const [input, setInput] = useState('')
   const [hostname, setHostname] = useState('')
-  const [certs, setCerts] = useState<CertificateInfo[] | null>(null)
+  const [parsed, setParsed] = useState<ParsedCertificateInput | null>(null)
   const [error, setError] = useState<string | null>(null)
   // Parsing is async (fingerprint digests); ignore results from stale keystrokes.
   const requestId = useRef(0)
@@ -368,34 +534,35 @@ export function CertificateParser() {
     setInput(value)
     const id = ++requestId.current
     if (!value.trim()) {
-      setCerts(null)
+      setParsed(null)
       setError(null)
       return
     }
     try {
-      const result = await parseCertificates(value)
+      const result = await parseCertificateInput(value)
       if (id !== requestId.current) return
-      setCerts(result)
+      setParsed(result)
       setError(null)
     } catch (e) {
       if (id !== requestId.current) return
-      setCerts(null)
+      setParsed(null)
       setError(e instanceof Error ? e.message : 'Unknown error')
     }
   }
 
+  const certs = parsed?.kind === 'certificates' ? parsed.certs : null
   const links = certs ? chainLinks(certs) : []
   const chainOk = links.length > 0 && links.every(Boolean)
 
   return (
     <>
       <div className="input-section">
-        <label htmlFor="cert-input">Paste or drop Certificate (PEM, DER, base64 DER, or hex)</label>
+        <label htmlFor="cert-input">Paste or drop Certificate or CSR (PEM, DER, base64 DER, or hex)</label>
         <textarea
           id="cert-input"
           value={input}
           onChange={(e) => handleChange(e.target.value)}
-          placeholder="-----BEGIN CERTIFICATE-----&#10;MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ...&#10;-----END CERTIFICATE-----&#10;&#10;Header/footer optional. Paste a full chain to inspect every certificate."
+          placeholder="-----BEGIN CERTIFICATE-----&#10;MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ...&#10;-----END CERTIFICATE-----&#10;&#10;Header/footer optional. Paste a full chain to inspect every certificate, or a certificate request (CSR)."
           spellCheck={false}
           style={{ minHeight: 170 }}
           className={dragging ? 'drag-over' : undefined}
@@ -403,7 +570,7 @@ export function CertificateParser() {
         />
       </div>
 
-      {certs && certs.length > 0 && (
+      {parsed && (
         <div className="input-section">
           <label htmlFor="cert-hostname">Check Hostname (optional)</label>
           <input
@@ -430,14 +597,20 @@ export function CertificateParser() {
         </div>
       )}
 
-      {!certs && !error && (
+      {!parsed && !error && (
         <div className="empty-state">
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
             <rect x="3" y="4" width="18" height="13" rx="2" />
             <circle cx="12" cy="10" r="2.5" />
             <path d="M9 17.5 8 22l4-2 4 2-1-4.5" />
           </svg>
-          <p>Paste a certificate or drop a file above to inspect it</p>
+          <p>Paste a certificate or CSR, or drop a file above, to inspect it</p>
+        </div>
+      )}
+
+      {parsed?.kind === 'csr' && (
+        <div className="output-grid">
+          <CsrCards csr={parsed.csr} hostname={hostname} />
         </div>
       )}
 
